@@ -7,7 +7,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;450;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="commun.css?v=47">
+<link rel="stylesheet" href="commun.css?v=48">
 <style>
   /* propre au pilotage : la grille de saisie des objectifs */
   .objectifs th.gauche { padding-left: 0; }
@@ -27,9 +27,9 @@
 </div>
 <div class="etat-sauve" id="sauve" role="status" aria-live="polite"></div>
 
-<script src="commun.js?v=47"></script>
-<script src="graphes.js?v=47"></script>
-<script src="smartof_sync.js?v=47"></script>
+<script src="commun.js?v=48"></script>
+<script src="graphes.js?v=48"></script>
+<script src="smartof_sync.js?v=48"></script>
 <script>
 /* =========================================================================
    Pilotage — les deux tableaux de bord.
@@ -48,7 +48,7 @@
 'use strict';
 
 /* Affiché dans le bandeau : une page sortie du cache montre l'ancien numéro. */
-var VERSION = 'v47';
+var VERSION = 'v48';
 
 var TABLES = ['Annees', 'Formations', 'Projections', 'Ventes_inter', 'Ventes_intra',
   'SmartOF_sessions',
@@ -484,6 +484,327 @@ function croisementTarifs(a) {
     return c;
   }).filter(function (c) { return c.projetRecette || c.facture; })
     .sort(function (x, y) { return y.facture - x.facture; });
+}
+
+/* LE DÉLAI DE FACTURATION
+   Le reste à facturer est un stock : il dit combien dort. Il ne dit pas
+   depuis quand, ni si cela s'améliore. Le délai est l'écoulement de ce
+   stock — fin de session, puis facture — et c'est le seul des deux sur
+   lequel l'organisme a la main.
+
+   UN PIÈGE QUI RETOURNE LA MESURE
+   Faire la moyenne des délais des factures émises flatte les mois récents :
+   d'un mois à peine écoulé, seules les factures rapides existent déjà, les
+   lentes n'ont pas encore eu lieu. La mesure s'améliore donc à mesure
+   qu'elle se dégrade. Un mois ne s'affiche jamais seul ici : à côté du
+   délai viennent toujours la part encore non facturée et l'âge de la plus
+   vieille session en attente — c'est cette dernière qui alerte, pas la
+   médiane.
+
+   LA MÉDIANE, PAS LA MOYENNE
+   Une facture partie onze mois après tire toute une moyenne et ne dit rien
+   de l'ordinaire. La médiane dit ce qui se passe d'habitude ; le maximum
+   dit ce qui a dérapé. Les deux sont donnés, la moyenne non.
+
+   LA COHORTE EST LE MOIS DE FIN DE SESSION
+   Classer par mois d'émission mélangerait des sessions de janvier dans le
+   mois de mars : la valeur ne mesurerait plus rien. On range chaque session
+   au mois où elle s'est terminée, et on regarde ce qu'elle est devenue. */
+
+var JOUR_MS = 86400000;
+
+/* La date métier d'une facture. Réserve honnête : ce qui est stocké est
+   `createdAt`, l'horodatage technique de SmartOF. La documentation des
+   émargements distingue explicitement l'horodatage métier du journal
+   technique ; il est donc probable qu'une date d'émission existe et ne soit
+   pas celle-là. L'écart se compte en jours, pas en semaines, mais l'écran
+   le dit plutôt que de le taire. */
+function dateFacture(f) { return quandJour(f && f.date); }
+function quandJour(v) {
+  if (v instanceof Date) return isNaN(v.getTime()) ? null : v.getTime();
+  if (typeof v === 'number' && isFinite(v)) {
+    /* Grist stocke ses dates en secondes depuis l'époque */
+    return v > 1e11 ? v : v * 1000;
+  }
+  var t = OF.texte(v).trim();
+  if (!t) return null;
+  var m = /^(\d{4})-(\d{2})-(\d{2})/.exec(t);
+  if (m) return Date.UTC(+m[1], +m[2] - 1, +m[3]);
+  var d = Date.parse(t);
+  return isNaN(d) ? null : d;
+}
+
+function delaiDisponible() {
+  var Tf = tableProche('SmartOF_factures');
+  var Ts = tableSessions();
+  return !!(Tf && Ts && OF.table(Tf).length);
+}
+
+/* Une ligne par session vendue et terminée : quand elle s'est finie, quand
+   elle a été facturée pour la première fois, et combien elle porte. */
+function sessionsAFacturer(a) {
+  var Tf = tableProche('SmartOF_factures');
+  var Ts = tableSessions();
+  if (!Tf || !Ts) return [];
+  var SY = window.SmartOFSync;
+  var compte = SY ? SY.factureCompte : function () { return true; };
+
+  /* la première facture de chaque session : c'est le délai d'émission, pas
+     celui du solde — une session facturée en deux fois est facturée */
+  var premiere = {};
+  OF.table(Tf).forEach(function (f) {
+    if (!compte(f)) return;
+    var u = OF.texte(f.session_uid);
+    if (!u) return;
+    var d = dateFacture(f);
+    if (d === null) return;
+    if (premiere[u] === undefined || d < premiere[u]) premiere[u] = d;
+  });
+
+  var maintenant = Date.now();
+  var out = [];
+  OF.table(Ts).forEach(function (sess) {
+    if (champDe(sess, Ts, 'archive')) return;
+    if (a && champDe(sess, Ts, 'annee') !== a.id) return;
+    var vendu = nombre(champDe(sess, Ts, 'vendu'));
+    /* une session qui n'a rien vendu n'a rien à facturer : la compter
+       gonflerait la part « non facturée » de sessions sans objet */
+    if (vendu <= 0) return;
+    var fin = quandJour(champDe(sess, Ts, 'date_fin'));
+    if (fin === null) fin = quandJour(champDe(sess, Ts, 'date_debut'));
+    /* une session à venir n'est pas en retard */
+    if (fin === null || fin > maintenant) return;
+
+    var uid = OF.texte(champDe(sess, Ts, 'uid'));
+    var faite = premiere[uid];
+    out.push({
+      uid: uid,
+      nom: OF.texte(champDe(sess, Ts, 'custom_id'))
+        || OF.texte(champDe(sess, Ts, 'nom')) || uid.slice(0, 8),
+      formation: champDe(sess, Ts, 'formation') || 0,
+      fin: fin,
+      mois: new Date(fin).getUTCMonth() + 1,
+      vendu: vendu,
+      facturee: faite !== undefined,
+      /* le délai ne peut pas être négatif : une facture émise avant la fin
+         de session est un acompte, pas une avance sur le délai */
+      delai: faite !== undefined ? Math.max(0, Math.round((faite - fin) / JOUR_MS)) : null,
+      age: faite !== undefined ? null : Math.round((maintenant - fin) / JOUR_MS),
+    });
+  });
+  return out;
+}
+
+function mediane(liste) {
+  if (!liste.length) return null;
+  var t = liste.slice().sort(function (x, y) { return x - y; });
+  var m = Math.floor(t.length / 2);
+  return t.length % 2 ? t[m] : Math.round((t[m - 1] + t[m]) / 2);
+}
+
+function cumulDelai(lignes) {
+  var faites = lignes.filter(function (l) { return l.facturee; });
+  var attente = lignes.filter(function (l) { return !l.facturee; });
+  var delais = faites.map(function (l) { return l.delai; });
+  return {
+    sessions: lignes.length,
+    facturees: faites.length,
+    enAttente: attente.length,
+    venduEnAttente: attente.reduce(function (n, l) { return n + l.vendu; }, 0),
+    mediane: mediane(delais),
+    pire: delais.length ? Math.max.apply(null, delais) : null,
+    plusVieille: attente.length
+      ? Math.max.apply(null, attente.map(function (l) { return l.age; })) : null,
+    partAttente: lignes.length ? attente.length / lignes.length : null,
+  };
+}
+
+function jours(n) {
+  if (n === null || n === undefined) return '—';
+  return OF.ent(n) + ' j';
+}
+
+function sectionDelai(zone, a) {
+  if (!delaiDisponible()) return;
+  var lignes = sessionsAFacturer(a);
+  if (!lignes.length) return;
+  var c = cumulDelai(lignes);
+
+  zone.appendChild(titre('Combien de temps avant la facture'));
+
+  var sous = document.createElement('p');
+  sous.className = 'sous';
+  sous.textContent = 'Le reste à facturer dit combien dort ; ceci dit depuis quand. '
+    + 'Le délai court de la fin de la session à sa première facture.';
+  zone.appendChild(sous);
+
+  var t = document.createElement('div');
+  t.className = 'tuiles';
+  var poser = function (lib, val, ctx, cls) {
+    var d = document.createElement('div');
+    d.className = 'tuile';
+    d.innerHTML = '<div class="tuile-lib">' + OF.echappe(lib) + '</div>'
+      + '<div class="tuile-val' + (cls ? ' ' + cls : '') + '">' + OF.echappe(val) + '</div>'
+      + '<div class="tuile-ctx">' + OF.echappe(ctx) + '</div>';
+    t.appendChild(d);
+  };
+  poser('Délai médian', jours(c.mediane),
+    c.facturees ? 'sur ' + OF.plur(c.facturees, 'session facturée', 'sessions facturées')
+      : 'aucune session facturée');
+  poser('Le pire', jours(c.pire), 'la facture la plus tardive');
+  poser('Pas encore facturées', OF.ent(c.enAttente),
+    c.partAttente !== null
+      ? Math.round(c.partAttente * 100) + ' % des sessions terminées' : '',
+    c.enAttente ? 'negatif' : '');
+  poser('En attente depuis', jours(c.plusVieille),
+    c.plusVieille !== null ? 'la plus vieille session terminée' : 'rien en attente',
+    c.plusVieille !== null && c.plusVieille > 90 ? 'negatif' : '');
+  poser('Vendu en attente', OF.eur(c.venduEnAttente),
+    'terminé, pas encore facturé', c.venduEnAttente ? 'negatif' : '');
+  zone.appendChild(t);
+
+  moisParMois(zone, lignes, a);
+  retardataires(zone, lignes);
+
+  var n = document.createElement('p');
+  n.className = 'aide';
+  n.innerHTML = 'La <b>médiane</b> est donnée, pas la moyenne : une facture partie onze '
+    + 'mois après tirerait toute une moyenne sans rien dire de l\'ordinaire. Les sessions '
+    + 'sans rien de vendu et celles qui ne sont pas terminées sont écartées — elles ne '
+    + 'peuvent pas être en retard. La date de facture lue est <code>createdAt</code>, '
+    + 'l\'horodatage technique de SmartOF ; si une date d\'émission métier existe, '
+    + 'l\'écart se compte en jours.';
+  zone.appendChild(n);
+}
+
+var MOIS_COURT = ['janv.', 'févr.', 'mars', 'avril', 'mai', 'juin',
+  'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'];
+
+function moisParMois(zone, lignes, a) {
+  var par = {};
+  for (var m = 1; m <= 12; m++) par[m] = [];
+  lignes.forEach(function (l) { par[l.mois].push(l); });
+  var cumuls = [];
+  for (var k = 1; k <= 12; k++) cumuls.push({ mois: k, c: cumulDelai(par[k]) });
+  var vus = cumuls.filter(function (x) { return x.c.sessions; });
+  if (vus.length < 2) return;
+
+  G.figure(zone, {
+    titre: 'Délai médian, par mois de fin de session',
+    sous: 'Chaque session est rangée au mois où elle s\'est terminée, et non au mois où '
+      + 'elle a été facturée : mélanger les cohortes ôterait tout sens à la valeur. '
+      + 'Un mois sans session terminée n\'a pas de délai.',
+    haut: 210,
+    chiffres: G.chiffres('Les chiffres',
+      ['Mois de fin', 'Sessions terminées', 'Facturées', 'Délai médian', 'Le pire',
+        'En attente', 'Depuis', 'Vendu en attente'],
+      cumuls.map(function (x) {
+        return [MOIS_COURT[x.mois - 1], OF.ent(x.c.sessions), OF.ent(x.c.facturees),
+          jours(x.c.mediane), jours(x.c.pire), OF.ent(x.c.enAttente),
+          jours(x.c.plusVieille), x.c.venduEnAttente ? OF.eur(x.c.venduEnAttente) : '—'];
+      })),
+    dessin: function (larg, haut) {
+      return G.ligne({
+        larg: larg, haut: haut,
+        valeurs: cumuls.map(function (x) {
+          return {
+            libelle: MOIS_COURT[x.mois - 1],
+            valeur: x.c.mediane,
+            bulle: '<b>' + MOIS_COURT[x.mois - 1] + '</b><span class="second">'
+              + OF.plur(x.c.sessions, 'session terminée', 'sessions terminées') + '</span>'
+              + (x.c.mediane === null ? '<span class="second">aucune facturée</span>'
+                : '<span class="second">médiane ' + jours(x.c.mediane)
+                  + ' · pire ' + jours(x.c.pire) + '</span>')
+              + (x.c.enAttente ? '<span class="second">' + OF.ent(x.c.enAttente)
+                + ' en attente depuis ' + jours(x.c.plusVieille) + '</span>' : '')
+          };
+        }),
+        formatY: function (n) { return n + ' j'; },
+        unite: 'en jours',
+        description: 'Délai médian entre la fin d\'une session et sa première facture, '
+          + 'par mois de fin de session.'
+      });
+    }
+  });
+
+  /* LA PART NON FACTURÉE, À CÔTÉ ET NON SUR LE MÊME AXE
+     C'est elle qui corrige le délai médian : un mois rapide dont la moitié
+     reste à facturer n'est pas un mois rapide, c'est un mois à moitié
+     commencé. Deux axes sur un même dessin auraient laissé croire à une
+     corrélation qu'on n'a pas mesurée ; deux dessins ne mentent pas. */
+  if (cumuls.some(function (x) { return x.c.enAttente; })) {
+    G.figure(zone, {
+      titre: 'Part des sessions encore à facturer, par mois de fin',
+      sous: 'À lire avec le délai ci-dessus : un mois récent paraît rapide parce que '
+        + 'seules ses factures rapides existent déjà. C\'est cette barre qui dit si le '
+        + 'mois est fini d\'être facturé.',
+      haut: 180,
+      dessin: function (larg, haut) {
+        return G.barres({
+          larg: larg, haut: haut,
+          valeurs: cumuls.map(function (x) {
+            return {
+              libelle: MOIS_COURT[x.mois - 1],
+              valeur: x.c.partAttente === null ? 0 : Math.round(x.c.partAttente * 100),
+              bulle: '<b>' + MOIS_COURT[x.mois - 1] + '</b><span class="second">'
+                + OF.ent(x.c.enAttente) + ' sur ' + OF.ent(x.c.sessions)
+                + ' encore à facturer</span>'
+                + (x.c.venduEnAttente ? '<span class="second">'
+                  + OF.eur(x.c.venduEnAttente) + ' en attente</span>' : '')
+            };
+          }),
+          formatVal: function (n) { return n + ' %'; },
+          unite: 'en %',
+          description: 'Part des sessions terminées non encore facturées, par mois de fin.'
+        });
+      }
+    });
+  }
+}
+
+/* Les sessions qui attendent le plus : une liste se traite, un pourcentage
+   ne se traite pas. */
+function retardataires(zone, lignes) {
+  var attente = lignes.filter(function (l) { return !l.facturee; })
+    .sort(function (x, y) { return y.age - x.age; });
+  if (!attente.length) return;
+
+  var parFormation = OF.parId(OF.table('Formations'));
+  var t = document.createElement('table');
+  t.className = 'matrice';
+  t.innerHTML = '<thead><tr><th class="gauche">Session terminée, pas facturée</th>'
+    + '<th class="gauche">Formation</th><th class="calcule">Fin</th>'
+    + '<th>En attente depuis</th><th>Vendu</th></tr></thead>';
+  var corps = document.createElement('tbody');
+  attente.slice(0, 20).forEach(function (l) {
+    var tr = document.createElement('tr');
+    var f = l.formation ? parFormation[l.formation] : null;
+    var d = new Date(l.fin);
+    [[l.nom, 'gauche libelle'],
+     [f ? (OF.texte(f.intitule) || 'formation ' + f.id) : 'non rapprochée', 'gauche'],
+     [('0' + d.getUTCDate()).slice(-2) + '/' + ('0' + (d.getUTCMonth() + 1)).slice(-2)
+       + '/' + d.getUTCFullYear(), 'calcul calcule'],
+     [jours(l.age), 'calcul' + (l.age > 90 ? ' negatif' : '')],
+     [OF.eur(l.vendu), 'calcul']
+    ].forEach(function (x) {
+      var td = document.createElement('td');
+      td.className = x[1];
+      td.textContent = x[0];
+      tr.appendChild(td);
+    });
+    corps.appendChild(tr);
+  });
+  t.appendChild(corps);
+  zone.appendChild(defilant(t));
+
+  if (attente.length > 20) {
+    var p = document.createElement('p');
+    p.className = 'note';
+    p.textContent = 'Les 20 plus anciennes sont affichées ; ' + (attente.length - 20)
+      + ' autres suivent. Le tri est par ancienneté : c\'est le haut de la liste qui '
+      + 'coûte, pas le bas.';
+    zone.appendChild(p);
+  }
 }
 
 function sectionTarifs(zone, a) {
@@ -1906,6 +2227,7 @@ function pageAnnee(a) {
       'Le vendu face au projeté, formation par formation.'));
     detailFormations(zone, a);
     sectionFactureVentile(zone, a);
+    sectionDelai(zone, a);
     sectionTarifs(zone, a);
     sectionGestionnaires(zone, a);
     barreRafraichir(zone);

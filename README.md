@@ -886,6 +886,46 @@ un pourcentage ne se traite pas.
 L'année d'une facture vient de **sa session**, pas de sa date d'émission : une facture de
 décembre peut partir en janvier.
 
+## Le délai de facturation : l'écoulement, pas le stock
+
+Le reste à facturer dit **combien** dort. Il ne dit ni **depuis quand**, ni si cela s'améliore.
+Le délai est l'écoulement de ce stock — fin de session, puis première facture — et c'est le
+seul des deux délais sur lequel l'organisme a la main. Le second, facture → encaissement,
+dépend du client : l'échéance contractuelle est connue, la date de règlement ne l'est pas.
+
+### Le piège qui retourne la mesure
+
+Faire la moyenne des délais des factures émises **flatte les mois récents** : d'un mois à peine
+écoulé, seules les factures rapides existent déjà, les lentes n'ont pas encore eu lieu. La
+mesure s'améliore à mesure qu'elle se dégrade.
+
+Un mois ne s'affiche donc jamais seul. À côté du délai viennent toujours la **part encore non
+facturée** et l'**âge de la plus vieille session en attente** — c'est cette dernière qui alerte,
+pas la médiane. Les deux sont dessinées séparément et non sur deux axes d'un même graphique :
+un double axe aurait laissé croire à une corrélation que personne n'a mesurée.
+
+### Trois autres décisions
+
+- **La médiane, pas la moyenne.** Une facture partie onze mois après tire toute une moyenne
+  sans rien dire de l'ordinaire. La médiane dit ce qui se passe d'habitude, le maximum dit ce
+  qui a dérapé ; les deux sont donnés, la moyenne non.
+- **La cohorte est le mois de fin de session.** Classer par mois d'émission mélangerait des
+  sessions de janvier dans le mois de mars, et la valeur ne mesurerait plus rien.
+- **Ce qui ne peut pas être en retard est écarté** : une session qui n'a rien vendu, et une
+  session qui n'est pas terminée. Les compter gonflerait la part « non facturée » de cas sans
+  objet. Une facture émise avant la fin de session est un acompte : elle donne un délai de
+  zéro, jamais un délai négatif.
+
+Et une liste nommée des vingt sessions les plus anciennes encore à facturer, triée par
+ancienneté : une liste se traite, un pourcentage ne se traite pas.
+
+### Une réserve, dite à l'écran
+
+La date de facture lue est `createdAt`, l'**horodatage technique** de SmartOF. La documentation
+des émargements distingue explicitement l'horodatage métier du journal technique ; il est donc
+probable qu'une date d'émission métier existe et ne soit pas celle-là. L'écart se compte en
+jours, pas en semaines, mais l'écran le dit plutôt que de le taire.
+
 ## Tarif appliqué, tarif facturé
 
 La catégorie tarifaire se pose elle aussi sur l'organisation. Deux prix par place deviennent
